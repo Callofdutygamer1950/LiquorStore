@@ -1,0 +1,197 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Liquor compass</title>
+<style>
+:root{color-scheme:dark;--bg:#14110f;--ink:#f3ede4;--dim:#9a8f82;--brass:#c9a45c;--red:#d2442b}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif;display:grid;place-items:center;text-align:center;padding:20px;-webkit-user-select:none;user-select:none}
+main{width:min(88vw,420px)}
+svg{width:100%;height:auto;display:block}
+#needle{transition:transform .25s ease-out;transform-origin:200px 200px}
+#dial{transition:transform .25s ease-out;transform-origin:200px 200px}
+button{margin-top:28px;font:600 17px system-ui,sans-serif;padding:14px 28px;border-radius:999px;border:2px solid var(--brass);background:transparent;color:var(--brass);min-height:48px}
+#status{margin-top:18px;color:var(--dim);min-height:1.5em;font-size:15px}
+@media (prefers-reduced-motion:reduce){#needle,#dial{transition:none}}
+</style>
+</head>
+<body>
+<main>
+  <svg viewBox="0 0 400 400" aria-label="Compass">
+    <circle cx="200" cy="200" r="192" fill="#1f1a16" stroke="#c9a45c" stroke-width="6"/>
+    <circle cx="200" cy="200" r="170" fill="none" stroke="#3a3129" stroke-width="2"/>
+    <g id="dial">
+      <g id="ticks"></g>
+      <text x="200" y="62" fill="#d2442b" font-size="34" font-weight="700" text-anchor="middle" font-family="system-ui">N</text>
+      <text x="348" y="212" fill="#f3ede4" font-size="26" text-anchor="middle" font-family="system-ui">E</text>
+      <text x="200" y="360" fill="#f3ede4" font-size="26" text-anchor="middle" font-family="system-ui">S</text>
+      <text x="52" y="212" fill="#f3ede4" font-size="26" text-anchor="middle" font-family="system-ui">W</text>
+    </g>
+    <g id="needle" opacity="0.25">
+      <polygon points="200,58 222,200 178,200" fill="#d2442b"/>
+      <polygon points="200,342 222,200 178,200" fill="#6b5d50"/>
+      <circle cx="200" cy="200" r="14" fill="#c9a45c"/>
+    </g>
+  </svg>
+  <button id="start" type="button">Start compass</button>
+  <div id="status"></div>
+</main>
+
+<script>
+{
+  // ---- settings ----
+  const RADII = [5000, 15000, 40000];      // search radius steps, in meters
+  const REQUERY_AFTER_M = 400;             // look again after you move this far
+  const OVERPASS = 'https://overpass-api.de/api/interpreter';
+
+  const needle = document.getElementById('needle');
+  const dial = document.getElementById('dial');
+  const statusEl = document.getElementById('status');
+  const startBtn = document.getElementById('start');
+
+  // draw tick marks on the dial
+  let t = '';
+  for (let d = 0; d < 360; d += 10) {
+    const big = d % 30 === 0;
+    t += `<line x1="200" y1="${big ? 34 : 38}" x2="200" y2="${big ? 50 : 46}" stroke="${big ? '#c9a45c' : '#5a4e43'}" stroke-width="${big ? 3 : 2}" transform="rotate(${d} 200 200)"/>`;
+  }
+  document.getElementById('ticks').innerHTML = t;
+
+  let here = null;          // {lat, lon}
+  let lastQueryAt = null;   // position of last store lookup
+  let store = null;         // {lat, lon}
+  let heading = null;       // degrees, 0 = north
+  let busy = false;
+
+  const say = msg => { statusEl.textContent = msg; };
+  const rad = d => d * Math.PI / 180;
+  const deg = r => r * 180 / Math.PI;
+
+  function distance(a, b) {
+    const R = 6371000;
+    const dLat = rad(b.lat - a.lat), dLon = rad(b.lon - a.lon);
+    const h = Math.sin(dLat / 2) ** 2 + Math.cos(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.sin(dLon / 2) ** 2;
+    return 2 * R * Math.asin(Math.sqrt(h));
+  }
+
+  function bearing(a, b) {
+    const y = Math.sin(rad(b.lon - a.lon)) * Math.cos(rad(b.lat));
+    const x = Math.cos(rad(a.lat)) * Math.sin(rad(b.lat)) -
+              Math.sin(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.cos(rad(b.lon - a.lon));
+    return (deg(Math.atan2(y, x)) + 360) % 360;
+  }
+
+  // keep rotations smooth across the 359 -> 0 wrap
+  const lastAngle = new Map();
+  function spin(el, target) {
+    const prev = lastAngle.get(el) ?? target;
+    let diff = ((target - prev) % 360 + 540) % 360 - 180;
+    const next = prev + diff;
+    lastAngle.set(el, next);
+    el.style.transform = `rotate(${next}deg)`;
+  }
+
+  function render() {
+    if (heading !== null) spin(dial, -heading);        // dial keeps N pointing north
+    if (here && store) {
+      const b = bearing(here, store);
+      spin(needle, heading === null ? b : b - heading);
+      needle.setAttribute('opacity', '1');
+    }
+  }
+
+  // Fine Wine & Good Spirits + beer distributors only
+  function keep(tags) {
+    const name = `${tags.name || ''} ${tags.brand || ''}`;
+    if (/fine wine|good spirits|wine\s*&\s*spirits/i.test(name)) return true;
+    if (/beer|distributor|beverage|brew/i.test(name) &&
+        (tags.shop === 'alcohol' || tags.shop === 'beverages')) return true;
+    return false;
+  }
+
+  async function findStore() {
+    if (busy || !here) return;
+    busy = true;
+    say('Looking for the nearest store…');
+    try {
+      for (const r of RADII) {
+        const q = `[out:json][timeout:25];
+          (nwr["shop"="alcohol"](around:${r},${here.lat},${here.lon});
+           nwr["shop"="beverages"](around:${r},${here.lat},${here.lon}););
+          out center tags;`;
+        const res = await fetch(OVERPASS, { method: 'POST', body: 'data=' + encodeURIComponent(q) });
+        if (!res.ok) throw new Error('Store lookup failed (' + res.status + ')');
+        const data = await res.json();
+        const found = data.elements
+          .filter(e => e.tags && keep(e.tags))
+          .map(e => ({ lat: e.lat ?? e.center?.lat, lon: e.lon ?? e.center?.lon }))
+          .filter(p => p.lat != null)
+          .sort((a, b) => distance(here, a) - distance(here, b));
+        if (found.length) {
+          store = found[0];
+          lastQueryAt = { ...here };
+          say('');
+          render();
+          return;
+        }
+      }
+      say('No stores found within 25 miles.');
+    } catch (err) {
+      say(err.message + ' — will retry.');
+      setTimeout(() => { busy = false; findStore(); }, 15000);
+      return;
+    } finally {
+      busy = false;
+    }
+  }
+
+  function onPosition(p) {
+    here = { lat: p.coords.latitude, lon: p.coords.longitude };
+    if (!lastQueryAt || distance(here, lastQueryAt) > REQUERY_AFTER_M) findStore();
+    render();
+  }
+
+  function onOrientation(e) {
+    if (typeof e.webkitCompassHeading === 'number') {
+      heading = e.webkitCompassHeading;                // iPhone
+    } else if (e.absolute && typeof e.alpha === 'number') {
+      heading = (360 - e.alpha) % 360;                 // Android
+    } else {
+      return;
+    }
+    const screenAngle = (screen.orientation && screen.orientation.angle) || window.orientation || 0;
+    heading = (heading + screenAngle + 360) % 360;
+    render();
+  }
+
+  startBtn.addEventListener('click', async () => {
+    if (!('geolocation' in navigator)) { say('This browser has no location support.'); return; }
+
+    // iPhone needs explicit permission for the compass sensor
+    if (typeof DeviceOrientationEvent !== 'undefined' &&
+        typeof DeviceOrientationEvent.requestPermission === 'function') {
+      try {
+        const ok = await DeviceOrientationEvent.requestPermission();
+        if (ok !== 'granted') say('Compass access denied — arrow will assume the phone faces north.');
+      } catch { say('Could not get compass access.'); }
+    }
+    if ('ondeviceorientationabsolute' in window) {
+      window.addEventListener('deviceorientationabsolute', onOrientation);
+    } else {
+      window.addEventListener('deviceorientation', onOrientation);
+    }
+
+    navigator.geolocation.watchPosition(onPosition,
+      err => say('Location error: ' + err.message),
+      { enableHighAccuracy: true, maximumAge: 10000, timeout: 20000 });
+
+    startBtn.hidden = true;
+    say('Getting your location…');
+  });
+}
+</script>
+</body>
+</html>
