@@ -14,6 +14,8 @@ svg{width:100%;height:auto;display:block}
 #needle{transition:transform .25s ease-out;transform-origin:200px 200px}
 #dial{transition:transform .25s ease-out;transform-origin:200px 200px}
 button{margin-top:28px;font:600 17px system-ui,sans-serif;padding:14px 28px;border-radius:999px;border:2px solid var(--brass);background:transparent;color:var(--brass);min-height:48px}
+#dist{margin-top:22px;font:700 clamp(36px,11vw,52px)/1.05 system-ui,sans-serif;color:var(--ink);font-variant-numeric:tabular-nums;min-height:1.05em}
+#dist small{font-size:.45em;font-weight:600;color:var(--brass);margin-left:6px}
 #status{margin-top:18px;color:var(--dim);min-height:1.5em;font-size:15px}
 @media (prefers-reduced-motion:reduce){#needle,#dial{transition:none}}
 </style>
@@ -36,6 +38,7 @@ button{margin-top:28px;font:600 17px system-ui,sans-serif;padding:14px 28px;bord
       <circle cx="200" cy="200" r="14" fill="#c9a45c"/>
     </g>
   </svg>
+  <div id="dist" aria-live="polite"></div>
   <button id="start" type="button">Start compass</button>
   <div id="status"></div>
 </main>
@@ -45,16 +48,25 @@ button{margin-top:28px;font:600 17px system-ui,sans-serif;padding:14px 28px;bord
   // ---- settings ----
   const RADII = [5000, 15000, 40000];      // search radius steps, in meters
   const REQUERY_AFTER_M = 400;             // look again after you move this far
-  const OVERPASS = 'https://overpass-api.de/api/interpreter';
+  // several public Overpass servers: if one is busy (502/504/429), try the next
+  const OVERPASS = [
+    'https://overpass-api.de/api/interpreter',
+    'https://overpass.kumi.systems/api/interpreter',
+    'https://overpass.private.coffee/api/interpreter',
+    'https://maps.mail.ru/osm/tools/overpass/api/interpreter'
+  ];
+  const SMOOTHING = 0.15;   // 0..1, lower = steadier compass, higher = snappier
 
   const needle = document.getElementById('needle');
   const dial = document.getElementById('dial');
   const statusEl = document.getElementById('status');
+  const distEl = document.getElementById('dist');
   const startBtn = document.getElementById('start');
 
   // draw tick marks on the dial
   let t = '';
   for (let d = 0; d < 360; d += 10) {
+    if (d % 90 === 0) continue;            // leave room for N / E / S / W
     const big = d % 30 === 0;
     t += `<line x1="200" y1="${big ? 34 : 38}" x2="200" y2="${big ? 50 : 46}" stroke="${big ? '#c9a45c' : '#5a4e43'}" stroke-width="${big ? 3 : 2}" transform="rotate(${d} 200 200)"/>`;
   }
@@ -100,6 +112,8 @@ button{margin-top:28px;font:600 17px system-ui,sans-serif;padding:14px 28px;bord
       const b = bearing(here, store);
       spin(needle, heading === null ? b : b - heading);
       needle.setAttribute('opacity', '1');
+      const feet = Math.round(distance(here, store) * 3.28084);
+      distEl.innerHTML = `${feet.toLocaleString()}<small>ft</small>`;
     }
   }
 
@@ -112,6 +126,28 @@ button{margin-top:28px;font:600 17px system-ui,sans-serif;padding:14px 28px;bord
     return false;
   }
 
+  async function overpass(q) {
+    let lastErr = 'no server answered';
+    for (const url of OVERPASS) {
+      try {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 30000);
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: 'data=' + encodeURIComponent(q),
+          signal: ctrl.signal
+        });
+        clearTimeout(timer);
+        if (res.ok) return await res.json();
+        lastErr = res.status;
+      } catch (e) {
+        lastErr = e.name === 'AbortError' ? 'timed out' : e.message;
+      }
+    }
+    throw new Error('Store lookup failed (' + lastErr + ')');
+  }
+
   async function findStore() {
     if (busy || !here) return;
     busy = true;
@@ -122,9 +158,7 @@ button{margin-top:28px;font:600 17px system-ui,sans-serif;padding:14px 28px;bord
           (nwr["shop"="alcohol"](around:${r},${here.lat},${here.lon});
            nwr["shop"="beverages"](around:${r},${here.lat},${here.lon}););
           out center tags;`;
-        const res = await fetch(OVERPASS, { method: 'POST', body: 'data=' + encodeURIComponent(q) });
-        if (!res.ok) throw new Error('Store lookup failed (' + res.status + ')');
-        const data = await res.json();
+        const data = await overpass(q);
         const found = data.elements
           .filter(e => e.tags && keep(e.tags))
           .map(e => ({ lat: e.lat ?? e.center?.lat, lon: e.lon ?? e.center?.lon }))
@@ -154,16 +188,32 @@ button{margin-top:28px;font:600 17px system-ui,sans-serif;padding:14px 28px;bord
     render();
   }
 
+  // smoothed heading kept as a unit vector so 359° -> 1° averages correctly
+  let hx = null, hy = null, lastDraw = 0;
+
   function onOrientation(e) {
+    let raw;
     if (typeof e.webkitCompassHeading === 'number') {
-      heading = e.webkitCompassHeading;                // iPhone
+      raw = e.webkitCompassHeading;                    // iPhone
     } else if (e.absolute && typeof e.alpha === 'number') {
-      heading = (360 - e.alpha) % 360;                 // Android
+      raw = 360 - e.alpha;                             // Android
     } else {
       return;
     }
     const screenAngle = (screen.orientation && screen.orientation.angle) || window.orientation || 0;
-    heading = (heading + screenAngle + 360) % 360;
+    raw = ((raw + screenAngle) % 360 + 360) % 360;
+
+    const x = Math.cos(rad(raw)), y = Math.sin(rad(raw));
+    if (hx === null) { hx = x; hy = y; }
+    else { hx += (x - hx) * SMOOTHING; hy += (y - hy) * SMOOTHING; }
+    const next = (deg(Math.atan2(hy, hx)) + 360) % 360;
+
+    // skip tiny wobbles and cap redraws at ~20 per second
+    const now = performance.now();
+    const change = heading === null ? 360 : Math.abs(((next - heading) % 360 + 540) % 360 - 180);
+    if (change < 1 || now - lastDraw < 50) return;
+    heading = next;
+    lastDraw = now;
     render();
   }
 
